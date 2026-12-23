@@ -7,6 +7,8 @@
 Rule: first 5m close above the 9:15-9:30 high (by 15:00), stop at the range
 midpoint, target 2R, else exit at 15:10. If one bar touches both, it counts as
 the stop. Today is left out. --cost-pct is an assumed round-trip charges + slippage.
+The Nifty filter keeps a trade only if Nifty 50's same 5m bar also closed above
+Nifty's own 9:15-9:30 high.
 """
 import argparse
 import datetime
@@ -24,8 +26,32 @@ DEFAULT = ("RELIANCE,HDFCBANK,ICICIBANK,INFY,TCS,SBIN,BHARTIARTL,ITC,LT,AXISBANK
            "JSWSTEEL,HCLTECH,WIPRO,M&M,ASIANPAINT,ULTRACEMCO,COALINDIA,CIPLA,DRREDDY,NESTLEIND")
 
 
+def by_day(chart, today):
+    """Yahoo chart -> {date: [(time, o, h, l, c)]}, past days only."""
+    days = {}
+    for b in chart["bars"]:
+        if b["t"] % 300:
+            continue
+        when = entry.to_eastern(entry.utc_of(b["t"]))
+        if when.date() < today and datetime.time(9, 15) <= when.time() < datetime.time(15, 30):
+            days.setdefault(when.date(), []).append((when.time(), b["o"], b["h"], b["l"], b["c"]))
+    return {d: sorted(v) for d, v in days.items()}
+
+
+def nifty_breakouts(today):
+    """{date: set of bar times where Nifty closed above its opening range}."""
+    chart = entry.parse_chart(entry.yahoo_get("/v8/finance/chart/%5ENSEI?range=60d&interval=5m"), "NIFTY")
+    out = {}
+    for day, bars in by_day(chart, today).items():
+        rng = [b for b in bars if b[0] < datetime.time(9, 30)]
+        if len(rng) == 3:
+            high = max(b[2] for b in rng)
+            out[day] = {b[0] for b in bars[3:] if b[4] > high}
+    return out
+
+
 def simulate(bars, cost_pct):
-    """One day's bars [(time, o, h, l, c)] -> (result, net R, net %) or None."""
+    """One day's bars -> (result, net R, net %, signal bar time) or None."""
     rng = [b for b in bars if b[0] < datetime.time(9, 30)]
     if len(rng) != 3:
         return None
@@ -55,7 +81,7 @@ def simulate(bars, cost_pct):
             break
         out = c
     net = out - buy - buy * cost_pct / 100
-    return result, net / risk, 100 * net / buy
+    return result, net / risk, 100 * net / buy, bars[i][0]
 
 
 def report(name, trades):
@@ -76,6 +102,11 @@ def main():
     ap.add_argument("--cost-pct", type=float, default=0.10)
     a = ap.parse_args()
     today = entry.to_eastern(entry.utc_now()).date()
+    try:
+        nifty = nifty_breakouts(today)
+    except entry.EntryError as e:
+        print("Could not get Nifty 50 bars: %s" % e)
+        return 1
     trades = []
     for sym in a.symbols.upper().split(","):
         try:
@@ -83,16 +114,9 @@ def main():
         except entry.EntryError as e:
             print("skip %s: %s" % (sym, e))
             continue
-        days = {}
-        for b in chart["bars"]:
-            if b["t"] % 300:
-                continue
-            when = entry.to_eastern(entry.utc_of(b["t"]))
-            if when.date() < today and datetime.time(9, 15) <= when.time() < datetime.time(15, 30):
-                days.setdefault(when.date(), []).append((when.time(), b["o"], b["h"], b["l"], b["c"]))
-        for day, bars in days.items():
-            r = simulate(sorted(bars), a.cost_pct)
-            if r and not math.isnan(r[1]):
+        for day, bars in by_day(chart, today).items():
+            r = simulate(bars, a.cost_pct)
+            if r and day in nifty and not math.isnan(r[1]):
                 trades.append((day,) + r)
         time.sleep(0.5)
     if not trades:
@@ -101,9 +125,12 @@ def main():
     dates = sorted({t[0] for t in trades})
     mid = dates[len(dates) // 2]
     print("%s to %s, cost %.2f%% a trade" % (dates[0], dates[-1], a.cost_pct))
-    report("All", trades)
-    report("First half", [t for t in trades if t[0] < mid])
-    report("Second half", [t for t in trades if t[0] >= mid])
+    for name, group in (("NO FILTER", trades),
+                        ("NIFTY FILTER", [t for t in trades if t[4] in nifty[t[0]]])):
+        print("\n== %s ==" % name)
+        report("All", group)
+        report("First half", [t for t in group if t[0] < mid])
+        report("Second half", [t for t in group if t[0] >= mid])
     return 0
 
 
