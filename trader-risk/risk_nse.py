@@ -3,6 +3,7 @@
 
     python trader-risk/risk_nse.py --capital 50000 --max-loss 500
 
+Blocks signals over 15 minutes old and breakouts that fell back into the range.
 No leverage. Charges and slippage are not included. It does not track
 daily loss or trades per day.
 """
@@ -30,6 +31,8 @@ def main():
         with open(a.plan, encoding="utf-8") as fh:
             p = json.load(fh)
         stop, target, planned = float(p["stop"]), float(p["target"]), float(p["entry"])
+        level = float((p.get("opening_range") or {}).get("high") or planned)
+        signal = datetime.datetime.strptime(p["date"] + " " + p["entry_time"], "%Y-%m-%d %I:%M %p")
         chart = entry.get_chart(p["symbol"], "5m")
         price = float(chart["meta"]["regularMarketPrice"])
         traded = entry.utc_of(chart["data_time"])
@@ -39,9 +42,12 @@ def main():
 
     now_utc = entry.utc_now()
     now = entry.to_eastern(now_utc)
+    age = (now - signal).total_seconds() / 60
     why = []
     if p["date"] != now.date().isoformat():
         why.append("the plan is not from today")
+    elif age > 15:
+        why.append("the signal is %d minutes old" % age)
     if not entry.session(now.date()):
         why.append("the market is closed today")
     elif not datetime.time(9, 30) <= now.time() <= datetime.time(15, 0):
@@ -50,6 +56,8 @@ def main():
         why.append("the price is more than 5 minutes old")
     if price <= stop:
         why.append("price is already at or under the stop")
+    elif price <= level:
+        why.append("price fell back to or under the breakout level")
     elif price >= target:
         why.append("price is already at or over the target")
     elif price - planned > 0.25 * (planned - stop):
